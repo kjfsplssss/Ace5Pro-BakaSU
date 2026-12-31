@@ -1,0 +1,266 @@
+name: Ace 5 Pro · BakaSU 6.6.118
+
+on:
+  workflow_dispatch:
+    inputs:
+      firmware:
+        description: "Android 17 选 17.0.0.102（CN01C30P01）。16 系仅供对应旧固件使用"
+        required: true
+        type: choice
+        default: '17.0.0.102'
+        options:
+          - '17.0.0.102'
+          - '16.0.10.500'
+          - '16.0.9.400'
+      device:
+        description: "留空只编译 Image。填 OP60EBL1 可额外打包 AnyKernel3，须核对固件版本"
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      FIRMWARE: ${{ inputs.firmware }}
+      DEVICE: ${{ inputs.device }}
+      BAKASU_REV: 5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac
+      CLANG_REV: 62dc563017359bca29c4a08f5f27d8ecae763462
+      AK3_REV: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+    steps:
+      - name: 选择 Ace 5 Pro 源码
+        run: |
+          set -euo pipefail
+          if [[ -n "$DEVICE" && "$DEVICE" != OP60EBL1 ]]; then
+            echo "::error::该项目仅适用于 PKR110 / OP60EBL1，请复核设备代号"
+            exit 1
+          fi
+          case "$FIRMWARE" in
+            17.0.0.102)
+              python3 - <<'PY'
+          import json, os, re, sys
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          api = "https://api.github.com/repos/OnePlusOSS/android_kernel_common_oneplus_sm8750/"
+          target = "PKR110_17.0.0.102(CN01C30P01)"
+          display_id = "PKR110_17.0.0.102(CN01)"
+
+          def request(path, **params):
+              url = api + path + "?" + urlencode(params)
+              req = Request(url, headers={"User-Agent": "Ace5Pro-source-check"})
+              try:
+                  with urlopen(req, timeout=30) as response:
+                      return json.load(response)
+              except (OSError, ValueError) as exc:
+                  sys.exit(f"::error::GitHub API 查询失败，未能判断源码是否已发布。请稍后重试。{exc}")
+
+          branches = request("branches", per_page=100, page=1)
+          refs = [b["name"] for b in branches
+                  if "ace5pro" in re.sub(r"[^a-z0-9]", "", b["name"].lower())]
+          matches = set()
+          candidates = set()
+          for ref in refs:
+              print("检查", ref)
+              for item in request("commits", sha=ref, per_page=100):
+                  title = item["commit"]["message"].split("\n", 1)[0]
+                  if target in title:
+                      matches.add(item["sha"])
+                  elif display_id in title:
+                      candidates.add(item["sha"])
+          if not matches and candidates:
+              print("仅匹配 ro.build.display.id 的候选提交", *sorted(candidates))
+              sys.exit(f"::error::找到 {display_id}，但未确认覆盖 CN01C30P01。请核对一加发布记录。")
+          if not matches:
+              sys.exit(f"::error::OnePlusOSS 的 Ace 5 Pro 分支近期提交中未找到 {target}。未使用旧版源码，未生成镜像。")
+          if len(matches) != 1 or not re.fullmatch("[0-9a-f]{40}", next(iter(matches))):
+              sys.exit("::error::无法唯一确定官方提交，请人工核对 OnePlusOSS 发布记录。")
+          with open("official-rev.txt", "w", encoding="ascii") as output:
+              print(matches.pop(), file=output)
+          PY
+              rev=$(cat official-rev.txt)
+              ;;
+            16.0.10.500) rev=78abcdde43de8f811cfe2cfa76d228302cb155bd ;;
+            16.0.9.400)  rev=ea859d3c6928147ba7c7d6b6a2c98b574036a6cf ;;
+            *) echo "::error::没有匹配的 PKR110 源码"; exit 1 ;;
+          esac
+          if [[ "$FIRMWARE" == 16.* ]]; then
+            echo "::warning::当前编译目标为 PKR110_$FIRMWARE，仅供对应旧固件使用，不能据此确认兼容 17.0.0.102。"
+          fi
+          echo "KERNEL_REV=$rev" >> "$GITHUB_ENV"
+          region=CN01
+          if [[ "$FIRMWARE" == 17.0.0.102 ]]; then region=CN01C30P01; fi
+          echo "BUILD_ID=PKR110_${FIRMWARE}($region)" >> "$GITHUB_ENV"
+          echo "PKR110 $FIRMWARE / $rev"
+          df -h .
+
+      - name: 安装 Ubuntu 编译依赖
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev libdw-dev \
+            libncurses-dev libzstd-dev zlib1g-dev dwarves kmod cpio \
+            lz4 zstd rsync git zip unzip python3 xxd device-tree-compiler \
+            binutils-aarch64-linux-gnu libtinfo6
+
+      - name: 下载固定版本的一加内核、Android Clang 和 BakaSU
+        run: |
+          set -euo pipefail
+          fetch_commit() {
+            local dir=$1 url=$2 rev=$3 attempt
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$url"
+            for attempt in 1 2 3; do
+              if git -C "$dir" -c http.version=HTTP/1.1 fetch --depth=1 --no-tags origin "$rev"; then
+                git -C "$dir" checkout --quiet --detach FETCH_HEAD
+                test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+                return 0
+              fi
+              sleep "$((attempt * 5))"
+            done
+            return 1
+          }
+          fetch_commit common https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8750.git "$KERNEL_REV"
+          git -C common log -1 --format=%s | grep -F "$BUILD_ID"
+          fetch_commit llvm https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 "$CLANG_REV"
+          # BakaSU 的 Kbuild 通过 Git 历史计算版本号，需要保留完整历史。
+          git clone --quiet --single-branch --branch v1.0.0 https://github.com/Baka-SU/BakaSU.git KernelSU
+          test "$(git -C KernelSU rev-parse HEAD)" = "$BAKASU_REV"
+          if [[ -n "$DEVICE" ]]; then
+            fetch_commit ak3 https://github.com/osm0sis/AnyKernel3.git "$AK3_REV"
+          fi
+          test -x llvm/clang-r510928/bin/clang
+          echo "$PWD/llvm/clang-r510928/bin" >> "$GITHUB_PATH"
+          df -h .
+
+      - name: 检查内核基线并集成 BakaSU
+        run: |
+          set -euo pipefail
+          cd common
+          grep -Fx 'VERSION = 6' Makefile
+          grep -Fx 'PATCHLEVEL = 6' Makefile
+          grep -Fx 'SUBLEVEL = 118' Makefile
+          grep -Fx 'KMI_GENERATION=8' build.config.common
+          grep -Fx 'BRANCH=android15-6.6' build.config.common
+          grep -Fx 'CLANG_VERSION=r510928' build.config.constants
+          grep -Fx 'CONFIG_LOCALVERSION="-4k"' arch/arm64/configs/gki_defconfig
+          # 按上游 setup.sh 的方式接入已固定的 Git 仓库，避免脚本另行拉取 main。
+          ln -s ../../KernelSU/kernel drivers/kernelsu
+          test -f drivers/kernelsu/Kbuild
+          test -f drivers/kernelsu/Kconfig
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          sed -i '/^endmenu$/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          test "$(grep -Fxc 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig)" = 1
+
+      - name: 生成配置并编译 ARM64 Image
+        run: |
+          set -euo pipefail
+          clang --version
+          pahole --version
+          out="$PWD/out"
+          mkdir -p "$out"
+          kbuild=(make -C common O="$out" ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu-
+                  LOCALVERSION= KCFLAGS=-D__ANDROID_COMMON_KERNEL__)
+          "${kbuild[@]}" gki_defconfig
+          common/scripts/config --file "$out/.config" \
+            --enable KSU --enable KSU_TRACEPOINT_HOOK \
+            --disable LOCALVERSION_AUTO \
+            --set-str LOCALVERSION "-android15-8-g${KERNEL_REV:0:12}-BakaSU-4k"
+          "${kbuild[@]}" olddefconfig
+          for flag in ARM64 ARM64_4K_PAGES MODVERSIONS F2FS_FS KSU KSU_TRACEPOINT_HOOK; do
+            grep -Fx "CONFIG_${flag}=y" "$out/.config" || { echo "::error::缺少 CONFIG_$flag=y"; exit 1; }
+          done
+          # 预先生成 BakaSU preinit 编译时需要的 ARM64 UAPI 头文件。
+          "${kbuild[@]}" -j"$(nproc)" headers
+          test -s "$out/usr/include/linux/unistd.h"
+          "${kbuild[@]}" -j"$(nproc)" Image
+
+      - name: 验证镜像、内核版本和内置符号
+        run: |
+          set -euo pipefail
+          image=out/arch/arm64/boot/Image
+          test -s "$image"
+          release=$(cat out/include/config/kernel.release)
+          test "$release" = "6.6.118-android15-8-g${KERNEL_REV:0:12}-BakaSU-4k"
+          grep -E '[[:space:]]kernelsu_init([.][^[:space:]]*)?$' out/System.map
+          python3 - "$image" <<'PY'
+          import sys
+          with open(sys.argv[1], "rb") as f:
+              header = f.read(64)
+          flags = int.from_bytes(header[24:32], "little")
+          if header[56:60] != b"ARM\x64" or (flags >> 1) & 3 != 1:
+              sys.exit("Image 的 ARM64 标识或 4K 页大小不匹配")
+          PY
+          mkdir dist
+          cp "$image" dist/Image
+          cp out/.config dist/kernel.config
+          {
+            echo "OnePlus Ace 5 Pro $BUILD_ID"
+            echo "release=$release"
+            echo "OnePlusOSS=$KERNEL_REV"
+            echo "BakaSU v1.0.0=$BAKASU_REV"
+            echo "Android clang-r510928=$CLANG_REV"
+            if [[ -n "$DEVICE" ]]; then
+              echo "AnyKernel3=$AK3_REV"
+              echo "device=$DEVICE"
+            fi
+            clang --version
+          } | tee dist/build-info.txt
+
+      - name: 可选 · 打包 AnyKernel3
+        if: inputs.device != ''
+        run: |
+          set -euo pipefail
+          cd ak3
+          cp ../dist/Image Image
+          cat > anykernel.sh <<'AK3'
+          properties() { '
+          kernel.string=OnePlus Ace 5 Pro PKR110 BakaSU 6.6.118
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=1
+          device.name1=DEVICE_PLACEHOLDER
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+          BLOCK=boot
+          IS_SLOT_DEVICE=auto
+          RAMDISK_COMPRESSION=auto
+          PATCH_VBMETA_FLAG=0
+          . tools/ak3-core.sh
+          split_boot
+          flash_boot
+          AK3
+          sed -i "s/DEVICE_PLACEHOLDER/$DEVICE/" anykernel.sh
+          sh -n anykernel.sh
+          test -x META-INF/com/google/android/update-binary
+          test -f tools/ak3-core.sh
+          zip -q -r9 ../dist/AnyKernel3-PKR110-"$FIRMWARE"-BakaSU.zip Image anykernel.sh tools META-INF LICENSE
+          unzip -tq ../dist/AnyKernel3-*.zip
+
+      - name: 生成 SHA-256 校验清单
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum ./* > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat build-info.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传内核产物
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: PKR110-${{ inputs.firmware }}-BakaSU-6.6.118-4k
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
